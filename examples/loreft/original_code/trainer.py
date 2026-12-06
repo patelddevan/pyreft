@@ -127,7 +127,8 @@ class ReftTrainer(Trainer):
         self,
         intervenable: pv.IntervenableModel,
         inputs,
-        return_outputs=False
+        return_outputs=False,
+        **kwargs # Hugging Face transformers v5+ passes num_items_in_batch into Trainer.compute_loss(...)
     ):
         # run intervened forward pass
         _, cf_outputs = intervenable(
@@ -158,6 +159,12 @@ class ReftTrainer(Trainer):
             os.makedirs(output_dir)
         self.model.save(save_directory=f"{output_dir}/intervenable_model")
 
+    def _load_from_checkpoint(self, resume_from_checkpoint, model):
+        ckpt_path = f"{resume_from_checkpoint}/intervenable_model"
+        if os.path.exists(ckpt_path):
+            logger.info(f"***** Loading model from {ckpt_path} *****")
+            self.model.load_intervention(ckpt_path)
+
 
 class ReftTrainerForSequenceClassification(ReftTrainer):
     
@@ -165,7 +172,8 @@ class ReftTrainerForSequenceClassification(ReftTrainer):
         self,
         intervenable: pv.IntervenableModel,
         inputs,
-        return_outputs=False
+        return_outputs=False,
+        **kwargs # Hugging Face transformers v5+ passes num_items_in_batch into Trainer.compute_loss(...)
     ):
         # run intervened forward pass
         _, cf_outputs = intervenable(
@@ -213,7 +221,11 @@ class ReftTrainerForSequenceClassification(ReftTrainer):
         # ensure everything is in eval mode
         self.model.model.eval()
         for k,v in  self.model.interventions.items():
-            _ = v[0].eval()
+            # Newer pyvene versions store each entry in 
+            # reft_model.interventions.items() directly 
+            # as the intervention module rather than a 
+            # tuple (intervention, ...).
+            _ = (v[0] if isinstance(v, tuple) else v).eval()
         
         batch_size = self.args.eval_batch_size
         data_collator = self.data_collator

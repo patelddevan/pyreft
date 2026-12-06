@@ -32,6 +32,9 @@ from trainer import (
 )
 from interventions import *
 
+import os
+import glob
+
 device = "cuda" if torch.cuda.is_available() else "cpu"
 classification_tasks = {"glue"}
 residual_stream_component_mapping = {
@@ -52,6 +55,7 @@ def finetune(
     model: str,
     layers: str,
     rank: int,
+    component: str, # target sub-module: 'block' (layers[l].output), 'attn' (o_proj.output), 'mlp' (down_proj.output), or 'both' (attn + mlp at rank // 2)
     position: str,
     epochs: int,
     seed: int,
@@ -69,6 +73,7 @@ def finetune(
     train_dataset: str,
     eval_dataset: str,
     save_model: bool,
+    resume: bool, # resume from checkpoint
     eval_batch_size: int,
     warmup_ratio: float,
     weight_decay: float,
@@ -113,11 +118,16 @@ def finetune(
     model_name = model
     model_str = model.split("/")[-1]
     train_dataset_str = train_dataset
+    # By default, run_name appends a microsecond timestamp (now), 
+    # which creates a brand-new empty folder on restart and 
+    # prevents resuming. Encoding args.component, rank, and 
+    # seed keeps each condition isolated and resumable.
     now = datetime.datetime.now().strftime("%Y%m%d%H%M%S%f")
+    suffix = f"{args.component}.r{rank}.s{seed}" if args.resume else f"{args.component}.{now}"
     if train_dataset is not None:
-        run_name = f"{model_str}.{task}.{train_dataset_str}.{test_split}.{now}"
+        run_name = f"{model_str}.{task}.{train_dataset_str}.{test_split}.{suffix}"
     else:
-        run_name = f"{model_str}.{task}.{now}"
+        run_name = f"{model_str}.{task}.{suffix}"
 
     # which layers to intervene on
     if layers != "all":
@@ -142,9 +152,12 @@ def finetune(
     tokenizer.pad_token = tokenizer.unk_token
     
     # load dataset splits
+    data_layers = layers * 2 if args.component == "both" else layers
+    # is required so the dataset loader creates 64 token-location slots 
+    # instead of 32 when you target two sub-modules per layer (attn + mlp).
     train_dataset, eval_datasets, trigger_tokens, num_labels = load_task(
         task, tokenizer, max_n_train_example, max_n_eval_example, train_dataset,
-        eval_dataset, test_split, seed, eval_batch_size, position, layers, train_on_inputs,
+        eval_dataset, test_split, seed, eval_batch_size, position, data_layers, train_on_inputs,
         max_length, use_normalized_template, share_weights
     )
     print("loaded", train_dataset, eval_datasets, num_labels)
@@ -196,7 +209,7 @@ def finetune(
         model = AutoModelForCausalLM.from_pretrained(
             model,
             torch_dtype=dtype if dtype != "float8" else None,  # save memory
-            load_in_8bit=True if dtype == "float8" else False,
+            # transformers v5 removed load_in_8bit as a direct argument
             device_map=device
         )
         config = model.config
@@ -222,30 +235,38 @@ def finetune(
         )
     data_collator = ReftDataCollator(data_collator=data_collator_fn)
 
-    # intervention config based on model type
+    # intervention config based on model type / sub-module target
     model_arch = model.config.architectures[0].lower()
-    if model_arch in residual_stream_component_mapping:
-        intervention_list = [{
-            "component": residual_stream_component_mapping[model_arch] % l,
-            "intervention": intervention_type(
-                embed_dim=config.hidden_size, low_rank_dimension=rank,
-                dropout=dropout, dtype=dtype, act_fn=act_fn, device=device,
-                add_bias=add_bias, keep_last_dim=True
-            )
-        } for l in layers]
-        config = pv.IntervenableConfig(intervention_list)
+    if model_arch in residual_stream_component_mapping and args.component == "block":
+        intervention_components = [
+            (residual_stream_component_mapping[model_arch], rank)
+        ]
     else:
-        config = pv.IntervenableConfig([{
-            "layer": l, "component": "block_output",
-            "low_rank_dimension": rank,
+        intervention_components = {
+            "block": [("model.layers[%s].output", rank)],
+            "attn": [("model.layers[%s].self_attn.o_proj.output", rank)],
+            "mlp": [("model.layers[%s].mlp.down_proj.output", rank)],
+            "both": [
+                ("model.layers[%s].self_attn.o_proj.output", rank // 2),
+                ("model.layers[%s].mlp.down_proj.output", rank // 2),
+            ],
+        }[args.component]
+    intervention_list = [
+        {
+            "component": component % layer,
             "intervention": intervention_type(
-                embed_dim=config.hidden_size, low_rank_dimension=rank,
+                embed_dim=config.hidden_size, low_rank_dimension=sub_rank,
                 dropout=dropout, dtype=dtype, act_fn=act_fn, device=device,
                 add_bias=add_bias, keep_last_dim=True
-            )
-        } for l in layers])
+            ),
+        }
+        for layer in layers
+        for component, sub_rank in intervention_components
+    ]
+    config = pv.IntervenableConfig(intervention_list)
 
     reft_model = pv.IntervenableModel(config, model)
+    reft_model.print_trainable_parameters()
     reft_model.set_device(device)
     reft_model.disable_model_gradients()
 
@@ -281,16 +302,16 @@ def finetune(
         per_device_train_batch_size=batch_size,
         per_device_eval_batch_size=eval_batch_size,
         gradient_accumulation_steps=gradient_accumulation_steps,
-        evaluation_strategy="epoch" if task == "glue" else "no",
-        save_strategy="epoch" if task == "glue" else "no",
+        eval_strategy="epoch" if task == "glue" else "no",
+        save_strategy="epoch",
         metric_for_best_model=metric_for_best_model if task == "glue" else None,
         load_best_model_at_end=True if task == "glue" else False,
         logging_strategy="steps",
-        save_total_limit=1, # for GLUE, it will save 2 at max.
+        save_total_limit=2, # for GLUE, it will save 2 at max.
         logging_steps=logging_steps,
         lr_scheduler_type=schedule,
         learning_rate=lr,
-        warmup_ratio=warmup_ratio,
+        warmup_steps=warmup_ratio,
         optim="adamw_torch",
         weight_decay=weight_decay,
         report_to="wandb" if is_wandb else "none",
@@ -302,14 +323,17 @@ def finetune(
     trainer_class = ReftTrainerForSequenceClassification if task in classification_tasks else ReftTrainer
     trainer = trainer_class(
         model=reft_model,
-        tokenizer=tokenizer,
+        processing_class=tokenizer,
         args=training_args,
         data_collator=data_collator,
         train_dataset=train_dataset,
         eval_dataset=in_train_eval_datasets if task == "glue" else None,
         compute_metrics=in_training_compute_metrics if task == "glue" else None,
     )
-    trainer.train()
+    ckpt_dir = f"{output_dir}/{run_name}"
+    has_ckpt = args.resume and len(glob.glob(os.path.join(ckpt_dir, "checkpoint-*"))) > 0
+    trainer.train(resume_from_checkpoint=True if has_ckpt else None)
+    os.makedirs(ckpt_dir, exist_ok=True)
 
     # dump config
     args_dict = vars(args)
@@ -321,7 +345,7 @@ def finetune(
     # ensure everything is in eval mode
     reft_model.model.eval()
     for k,v in reft_model.interventions.items():
-        _ = v[0].eval()
+        _ = (v[0] if isinstance(v, tuple) else v).eval()
 
     print({"n_params": n_params})
     # do eval
@@ -367,16 +391,18 @@ def main():
     parser.add_argument('-seed', '--seed', type=int, help='42', default=42)
     parser.add_argument('-l', '--layers', type=str, help='2;10;18;26', default='2;10;18;26')
     parser.add_argument('-r', '--rank', type=int, help=8, default=8)
+    parser.add_argument('-component', '--component', type=str, default='block', choices=['block', 'attn', 'mlp', 'both'])
     parser.add_argument('-p', '--position', type=str, help='last', default='last')
     parser.add_argument('-e', '--epochs', type=int, help='1', default=1)
     parser.add_argument('-is_wandb', '--is_wandb', action='store_true')
     parser.add_argument('-wandb_name', '--wandb_name', type=str, default="reft")
     parser.add_argument('-save_model', '--save_model', action='store_true')
+    parser.add_argument('-resume', '--resume', action='store_true')
     parser.add_argument('-max_n_train_example', '--max_n_train_example', type=int, default=None)
     parser.add_argument('-max_n_eval_example', '--max_n_eval_example', type=int, default=None)
     parser.add_argument(
         '-type', '--intervention_type', type=str, 
-        help='LearnedSourceLowRankRotatedSpaceIntervention', default="LearnedSourceLowRankRotatedSpaceIntervention")
+        help='ConditionedSourceLowRankRotatedSpaceIntervention', default="ConditionedSourceLowRankRotatedSpaceIntervention")
     parser.add_argument('-gradient_accumulation_steps', '--gradient_accumulation_steps', type=int, default=4)
     parser.add_argument('-batch_size', '--batch_size', type=int, default=4)
     parser.add_argument('-eval_batch_size', '--eval_batch_size', type=int, default=4)
