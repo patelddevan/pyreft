@@ -4,7 +4,7 @@
 One-time setup (in the intended Python environment):
     python nlp_wulver_pyreft_lora_loreft_forked.py --prepare
 
-Run with --method zero-shot, --method lora, or --method loreft. LoReFT accepts
+Run with --method zero_shot, --method lora, or --method loreft. LoReFT accepts
 --component block|attn|mlp|both. Then export HF_TOKEN before submitting to
 Wulver's course_gpu partition with one A100 10GB MIG instance. The token must
 have access to the gated model. Do not put the token in this file.
@@ -164,14 +164,16 @@ def prepare():
     print("Preparation complete. Submit this script as a Wulver GPU job.")
 
 
-def check_runtime():
+def check_runtime(require_training_data=True):
     if not ROOT.is_dir():
         raise FileNotFoundError(f"Project root does not exist: {ROOT}")
     if not TRAIN_SCRIPT.is_file():
         raise FileNotFoundError(
             f"Training script not found: {TRAIN_SCRIPT}. Run with --prepare first."
         )
-    if not (DATASET_ROOT / "math_10k" / "train.json").is_file():
+    if require_training_data and not (
+        DATASET_ROOT / "math_10k" / "train.json"
+    ).is_file():
         raise FileNotFoundError(
             f"Math dataset not found under {DATASET_ROOT}. Run with --prepare first."
         )
@@ -258,8 +260,8 @@ def train(model_name, component):
     run(command, cwd=LOREFT_ROOT, env=env)
 
 
-def runtime_environment():
-    check_runtime()
+def runtime_environment(require_training_data=True):
+    check_runtime(require_training_data=require_training_data)
     ensure_upstream_compatibility()
     HF_CACHE_ROOT.mkdir(parents=True, exist_ok=True)
     os.environ["HF_HOME"] = str(HF_CACHE_ROOT)
@@ -278,10 +280,18 @@ class GenerationOnlyModel:
         base_inputs = kwargs.pop("base")
         kwargs.pop("unit_locations", None)
         kwargs.pop("intervene_on_prompt", None)
+        kwargs.setdefault("num_beams", 1)
         return None, self.model.generate(**base_inputs, **kwargs)
 
 
-def load_math_split(tokenizer, model_config, dataset_name, split, train_on_inputs=False):
+def load_math_split(
+    tokenizer,
+    model_config,
+    dataset_name,
+    split,
+    train_on_inputs=False,
+    cutoff_len=None,
+):
     sys.path.insert(0, str(LOREFT_ROOT / "original_code"))
     from data import reformat_by_task
     from datasets import Dataset
@@ -293,7 +303,7 @@ def load_math_split(tokenizer, model_config, dataset_name, split, train_on_input
         task_prompt_template=task_config["math"]["task_prompt_template"],
         trigger_tokens=task_config["math"]["trigger_tokens"],
         tokenizer=tokenizer,
-        max_length=511,
+        max_length=511 if cutoff_len is None else cutoff_len - 1,
         position="f7+l7",
         layers=list(range(model_config.num_hidden_layers)),
         train_on_inputs=train_on_inputs,
@@ -345,7 +355,7 @@ def evaluate_math_model(model, tokenizer, run_name, run_dir, trainable_parameter
 
 
 def run_zero_shot(model_name):
-    env = runtime_environment()
+    env = runtime_environment(require_training_data=False)
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
 
@@ -362,13 +372,13 @@ def run_zero_shot(model_name):
     )
     model.eval()
 
-    run_name = "zero-shot.seed42"
-    run_dir = OUTPUT_ROOT / "zero-shot" / run_name
+    run_name = "zero_shot.seed42"
+    run_dir = OUTPUT_ROOT / "zero_shot" / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
     results = evaluate_math_model(model, tokenizer, run_name, run_dir, 0)
     with (run_dir / "run_config.json").open("w", encoding="utf-8") as config_file:
         json.dump(
-            {"method": "zero-shot", "model": model_name, "seed": 42},
+            {"method": "zero_shot", "model": model_name, "seed": 42},
             config_file,
             indent=2,
         )
@@ -413,6 +423,10 @@ def run_lora(
         cache_dir=env["HF_HOME"],
     )
     model.config.use_cache = False
+    model.gradient_checkpointing_enable(
+        gradient_checkpointing_kwargs={"use_reentrant": False}
+    )
+    model.enable_input_require_grads()
     lora_config = LoraConfig(
         task_type=TaskType.CAUSAL_LM,
         r=rank,
@@ -425,7 +439,12 @@ def run_lora(
     model.print_trainable_parameters()
 
     train_dataset, _ = load_math_split(
-        tokenizer, model.config, "math_10k", "train", train_on_inputs=False
+        tokenizer,
+        model.config,
+        "math_10k",
+        "train",
+        train_on_inputs=False,
+        cutoff_len=256,
     )
     train_dataset = train_dataset.remove_columns(
         [name for name in train_dataset.column_names if name not in {
@@ -452,7 +471,18 @@ def run_lora(
                 "dropout": dropout,
                 "target_modules": target_modules,
                 "epochs": 3,
-                "learning_rate": 9e-4,
+                "learning_rate": 3e-4,
+                "per_device_train_batch_size": 2,
+                "gradient_accumulation_steps": 8,
+                "effective_batch_size": 16,
+                "cutoff_len": 256,
+                "lr_scheduler_type": "linear",
+                "warmup_steps": 100,
+                "weight_decay": 0.0,
+                "optimizer": "adamw_torch",
+                "train_on_inputs": False,
+                "gradient_checkpointing": True,
+                "gradient_checkpointing_use_reentrant": False,
             },
             config_file,
             indent=2,
@@ -461,11 +491,11 @@ def run_lora(
         output_dir=str(run_dir / "trainer"),
         run_name=run_name,
         num_train_epochs=3,
-        per_device_train_batch_size=1,
-        gradient_accumulation_steps=16,
-        learning_rate=9e-4,
+        per_device_train_batch_size=2,
+        gradient_accumulation_steps=8,
+        learning_rate=3e-4,
         lr_scheduler_type="linear",
-        warmup_ratio=0.1,
+        warmup_steps=100,
         weight_decay=0.0,
         logging_strategy="steps",
         logging_steps=25,
@@ -473,6 +503,7 @@ def run_lora(
         report_to="none",
         bf16=True,
         gradient_checkpointing=True,
+        gradient_checkpointing_kwargs={"use_reentrant": False},
         label_names=["labels"],
         seed=42,
     )
@@ -510,7 +541,7 @@ def main():
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument(
         "--method",
-        choices=("zero-shot", "lora", "loreft"),
+        choices=("zero_shot", "zero-shot", "lora", "loreft"),
         default="loreft",
         help="zero-shot evaluation, LoRA fine-tuning, or LoReFT fine-tuning",
     )
@@ -519,15 +550,18 @@ def main():
         choices=("block", "attn", "mlp", "both"),
         help="LoReFT component; only valid for --method loreft",
     )
-    parser.add_argument("--lora-rank", type=int, default=8)
-    parser.add_argument("--lora-alpha", type=int, default=16)
-    parser.add_argument("--lora-dropout", type=float, default=0.0)
-    parser.add_argument("--lora-target-modules", default="q_proj,v_proj")
+    parser.add_argument("--lora-rank", type=int, default=32)
+    parser.add_argument("--lora-alpha", type=int, default=64)
+    parser.add_argument("--lora-dropout", type=float, default=0.05)
+    parser.add_argument(
+        "--lora-target-modules",
+        default="q_proj,k_proj,v_proj,up_proj,down_proj",
+    )
     args = parser.parse_args()
 
     if args.prepare:
         prepare()
-    elif args.method == "zero-shot":
+    elif args.method in ("zero_shot", "zero-shot"):
         if args.component is not None:
             parser.error("--component is only valid with --method loreft")
         run_zero_shot(args.model)

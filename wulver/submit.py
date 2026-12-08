@@ -14,12 +14,13 @@ TRAIN_DATA = ROOT / "pyreft" / "examples" / "loreft" / "datasets" / "math_10k" /
 CONDA_ENV = ROOT / ".conda" / "wulver"
 TOKEN_FILE = Path.home() / ".hf_token"
 SBATCH_FILE = ROOT / "submit.slurm"
+RESULTS_ROOT = ROOT / "results" / "pyreft_ablation_e3"
 
 ACCOUNT = "2026-fall-ds-680-yl258-ddp47"
 PARTITION = "course_gpu"
 QOS = "course"
 GPU_REQUEST = "gpu:a100_10g:1"
-WALLTIME = "06:00:00"
+WALLTIME = "24:00:00"
 MODEL_ID = "meta-llama/Llama-3.2-3B"
 
 
@@ -27,7 +28,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--method",
-        choices=("zero-shot", "lora", "loreft"),
+        choices=("zero_shot", "zero-shot", "lora", "loreft"),
         default="loreft",
         help="evaluation method; defaults to the existing LoReFT run",
     )
@@ -36,12 +37,12 @@ def main() -> None:
         choices=("block", "attn", "mlp", "both"),
         help="LoReFT component (required only when --method loreft)",
     )
-    parser.add_argument("--lora-rank", type=int, default=8)
-    parser.add_argument("--lora-alpha", type=int, default=16)
-    parser.add_argument("--lora-dropout", type=float, default=0.0)
+    parser.add_argument("--lora-rank", type=int, default=32)
+    parser.add_argument("--lora-alpha", type=int, default=64)
+    parser.add_argument("--lora-dropout", type=float, default=0.05)
     parser.add_argument(
         "--lora-target-modules",
-        default="q_proj,v_proj",
+        default="q_proj,k_proj,v_proj,up_proj,down_proj",
         help="comma-separated module names for LoRA",
     )
     args = parser.parse_args()
@@ -59,7 +60,10 @@ def main() -> None:
 
     if not ROOT.is_dir():
         raise FileNotFoundError(f"Course project root does not exist: {ROOT}")
-    for required in (LAUNCHER, TRAIN_SCRIPT, TRAIN_DATA):
+    required_files = [LAUNCHER, TRAIN_SCRIPT]
+    if args.method not in ("zero_shot", "zero-shot"):
+        required_files.append(TRAIN_DATA)
+    for required in required_files:
         if not required.is_file():
             raise FileNotFoundError(
                 f"Required project file is missing: {required}. "
@@ -74,11 +78,12 @@ def main() -> None:
             f"Private Hugging Face token file not found: {TOKEN_FILE}"
         )
 
-    job_name = "math-" + args.method
+    method = "zero_shot" if args.method == "zero-shot" else args.method
+    job_name = "math-" + method
     if args.method == "loreft":
         job_name += "-" + args.component
     command = (
-        f'python -u "{LAUNCHER}" --model "{MODEL_ID}" --method "{args.method}"'
+        f'python -u "{LAUNCHER}" --model "{MODEL_ID}" --method "{method}"'
     )
     if args.method == "loreft":
         command += f' --component "{args.component}"'
@@ -90,10 +95,21 @@ def main() -> None:
             f" --lora-target-modules {shlex.quote(args.lora_target_modules)}"
         )
 
+    if method in ("zero_shot", "lora"):
+        slurm_dir = RESULTS_ROOT / method / "slurm"
+        slurm_dir.mkdir(parents=True, exist_ok=True)
+        sbatch_file = slurm_dir / "submit.slurm"
+        slurm_output = slurm_dir / "%x.%j.out"
+        slurm_error = slurm_dir / "%x.%j.err"
+    else:
+        sbatch_file = SBATCH_FILE
+        slurm_output = Path("%x.%j.out")
+        slurm_error = Path("%x.%j.err")
+
     job_script = f"""#!/bin/bash -l
 #SBATCH --job-name={job_name}
-#SBATCH --output=%x.%j.out
-#SBATCH --error=%x.%j.err
+#SBATCH --output={slurm_output}
+#SBATCH --error={slurm_error}
 #SBATCH --partition={PARTITION}
 #SBATCH --account={ACCOUNT}
 #SBATCH --qos={QOS}
@@ -113,9 +129,9 @@ conda activate "{CONDA_ENV}"
 source "{TOKEN_FILE}"
 srun --cpu-bind=none {command}
 """
-    SBATCH_FILE.write_text(job_script, encoding="utf-8")
+    sbatch_file.write_text(job_script, encoding="utf-8")
     subprocess.run(
-        ["sbatch", str(SBATCH_FILE)],
+        ["sbatch", str(sbatch_file)],
         cwd=ROOT,
         check=True,
     )
