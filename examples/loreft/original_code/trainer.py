@@ -159,7 +159,7 @@ class ReftTrainer(Trainer):
             os.makedirs(output_dir)
         self.model.save(save_directory=f"{output_dir}/intervenable_model")
 
-    def _load_from_checkpoint(self, resume_from_checkpoint, model):
+    def _load_from_checkpoint(self, resume_from_checkpoint, model=None, **kwargs):
         ckpt_path = f"{resume_from_checkpoint}/intervenable_model"
         if os.path.exists(ckpt_path):
             logger.info(f"***** Loading model from {ckpt_path} *****")
