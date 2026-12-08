@@ -367,7 +367,10 @@ def reformat_by_task(
             if split == "train":
                 result["labels"][-1] = torch.cat((torch.tensor([-100]), result["labels"][-1]))
             result["intervention_locations"][-1] = (torch.IntTensor(result["intervention_locations"][-1]) + 1).tolist()
-            result["attention_mask"].append((result["input_ids"][-1] != tokenizer.pad_token_id).int())
+            # Mask the synthetic pad only; EOS may also be the pad token.
+            attention_mask = torch.ones_like(result["input_ids"][-1])
+            attention_mask[0] = 0
+            result["attention_mask"].append(attention_mask)
 
     return result, task_dataset, num_labels
 

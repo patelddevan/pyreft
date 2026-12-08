@@ -153,7 +153,7 @@ def finetune(
     # load tokenizer
     tokenizer = AutoTokenizer.from_pretrained(model_name)
     tokenizer.padding_side = "right" # we will use right padding for training with teacher-forcing
-    tokenizer.pad_token = tokenizer.unk_token
+    tokenizer.pad_token = tokenizer.unk_token or tokenizer.eos_token
     
     # load dataset splits
     data_layers = layers * 2 if args.component == "both" else layers
@@ -276,7 +276,7 @@ def finetune(
     config = pv.IntervenableConfig(intervention_list)
 
     reft_model = pv.IntervenableModel(config, model)
-    reft_model.print_trainable_parameters()
+    # Parameter count is reported later via count_parameters.
     reft_model.set_device(device)
     reft_model.disable_model_gradients()
 
