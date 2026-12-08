@@ -87,6 +87,21 @@ def ensure_upstream_compatibility():
         data_source = data_source.rsplit(old_attention_mask, 1)
         data_source = new_attention_mask.join(data_source)
 
+    old_dataset_path = '            data_path = f"./datasets/{dataset}/{split}.json"'
+    new_dataset_path = (
+        "            dataset_root = os.path.join("
+        "os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "
+        '"datasets")\n'
+        '            data_path = os.path.join(dataset_root, dataset, f"{split}.json")'
+    )
+    if new_dataset_path not in data_source:
+        if data_source.count(old_dataset_path) != 1:
+            raise RuntimeError(
+                "Could not safely locate the relative math dataset path in "
+                f"{LOREFT_ROOT / 'original_code' / 'data.py'}"
+            )
+        data_source = data_source.replace(old_dataset_path, new_dataset_path, 1)
+
     trainer_path = LOREFT_ROOT / "original_code" / "trainer.py"
     trainer_source = trainer_path.read_text(encoding="utf-8")
     old_checkpoint_loader = (
