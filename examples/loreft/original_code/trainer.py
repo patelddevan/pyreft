@@ -161,9 +161,18 @@ class ReftTrainer(Trainer):
 
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None, **kwargs):
         ckpt_path = f"{resume_from_checkpoint}/intervenable_model"
-        if os.path.exists(ckpt_path):
+        model_files = (
+            os.path.join(ckpt_path, "pytorch_model.bin"),
+            os.path.join(ckpt_path, "model.safetensors"),
+        )
+        if os.path.isdir(ckpt_path) and any(os.path.isfile(path) for path in model_files):
             logger.info(f"***** Loading model from {ckpt_path} *****")
             self.model.load_intervention(ckpt_path)
+        else:
+            logger.warning(
+                f"Skipping incomplete intervention checkpoint at {ckpt_path}; "
+                "no saved intervention weights were found."
+            )
 
 
 class ReftTrainerForSequenceClassification(ReftTrainer):
@@ -285,10 +294,18 @@ class ReftTrainerForSequenceClassification(ReftTrainer):
 
     def _load_best_model(self):
         logger.warning(f"Loading best model from {self.state.best_model_checkpoint} (score: {self.state.best_metric}).")
-        self.model.load_intervention(
-            f"{self.state.best_model_checkpoint}/intervenable_model", 
-            include_model=True
+        ckpt_path = f"{self.state.best_model_checkpoint}/intervenable_model"
+        model_files = (
+            os.path.join(ckpt_path, "pytorch_model.bin"),
+            os.path.join(ckpt_path, "model.safetensors"),
         )
+        if os.path.isdir(ckpt_path) and any(os.path.isfile(path) for path in model_files):
+            self.model.load_intervention(ckpt_path, include_model=True)
+        else:
+            logger.warning(
+                f"Skipping incomplete best intervention checkpoint at {ckpt_path}; "
+                "no saved intervention weights were found."
+            )
 
 def compute_metrics(
     task: str,

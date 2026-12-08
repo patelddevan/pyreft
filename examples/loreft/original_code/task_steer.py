@@ -341,7 +341,12 @@ def finetune(
         compute_metrics=in_training_compute_metrics if task == "glue" else None,
     )
     ckpt_dir = f"{output_dir}/{run_name}"
-    has_ckpt = resume and len(glob.glob(os.path.join(ckpt_dir, "checkpoint-*"))) > 0
+    checkpoint_dirs = glob.glob(os.path.join(ckpt_dir, "checkpoint-*"))
+    has_ckpt = resume and any(
+        os.path.isfile(os.path.join(checkpoint, "intervenable_model", "pytorch_model.bin"))
+        or os.path.isfile(os.path.join(checkpoint, "intervenable_model", "model.safetensors"))
+        for checkpoint in checkpoint_dirs
+    )
     if component == "both":
         torch.cuda.empty_cache()
     trainer.train(resume_from_checkpoint=True if has_ckpt else None)
