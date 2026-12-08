@@ -159,15 +159,20 @@ class ReftTrainer(Trainer):
             os.makedirs(output_dir)
         self.model.save(save_directory=f"{output_dir}/intervenable_model")
 
+    def has_intervention_checkpoint(self, checkpoint_path):
+        if not os.path.isfile(os.path.join(checkpoint_path, "config.json")):
+            return False
+        intervention_keys = list(self.model.interventions.keys())
+        return bool(intervention_keys) and all(
+            os.path.isfile(os.path.join(checkpoint_path, f"intkey_{key}.bin"))
+            for key in intervention_keys
+        )
+
     def _load_from_checkpoint(self, resume_from_checkpoint, model=None, **kwargs):
         ckpt_path = f"{resume_from_checkpoint}/intervenable_model"
-        model_files = (
-            os.path.join(ckpt_path, "pytorch_model.bin"),
-            os.path.join(ckpt_path, "model.safetensors"),
-        )
-        if os.path.isdir(ckpt_path) and any(os.path.isfile(path) for path in model_files):
+        if self.has_intervention_checkpoint(ckpt_path):
             logger.info(f"***** Loading model from {ckpt_path} *****")
-            self.model.load_intervention(ckpt_path)
+            self.model.load_intervention(ckpt_path, include_model=False)
         else:
             logger.warning(
                 f"Skipping incomplete intervention checkpoint at {ckpt_path}; "
@@ -295,12 +300,8 @@ class ReftTrainerForSequenceClassification(ReftTrainer):
     def _load_best_model(self):
         logger.warning(f"Loading best model from {self.state.best_model_checkpoint} (score: {self.state.best_metric}).")
         ckpt_path = f"{self.state.best_model_checkpoint}/intervenable_model"
-        model_files = (
-            os.path.join(ckpt_path, "pytorch_model.bin"),
-            os.path.join(ckpt_path, "model.safetensors"),
-        )
-        if os.path.isdir(ckpt_path) and any(os.path.isfile(path) for path in model_files):
-            self.model.load_intervention(ckpt_path, include_model=True)
+        if self.has_intervention_checkpoint(ckpt_path):
+            self.model.load_intervention(ckpt_path, include_model=False)
         else:
             logger.warning(
                 f"Skipping incomplete best intervention checkpoint at {ckpt_path}; "

@@ -342,14 +342,22 @@ def finetune(
     )
     ckpt_dir = f"{output_dir}/{run_name}"
     checkpoint_dirs = glob.glob(os.path.join(ckpt_dir, "checkpoint-*"))
-    has_ckpt = resume and any(
-        os.path.isfile(os.path.join(checkpoint, "intervenable_model", "pytorch_model.bin"))
-        or os.path.isfile(os.path.join(checkpoint, "intervenable_model", "model.safetensors"))
+    valid_checkpoint_dirs = [
+        checkpoint
         for checkpoint in checkpoint_dirs
-    )
+        if trainer.has_intervention_checkpoint(
+            os.path.join(checkpoint, "intervenable_model")
+        )
+    ]
+    resume_checkpoint = None
+    if resume and valid_checkpoint_dirs:
+        resume_checkpoint = max(
+            valid_checkpoint_dirs,
+            key=lambda checkpoint: int(os.path.basename(checkpoint).rsplit("-", 1)[-1]),
+        )
     if component == "both":
         torch.cuda.empty_cache()
-    trainer.train(resume_from_checkpoint=True if has_ckpt else None)
+    trainer.train(resume_from_checkpoint=resume_checkpoint)
     os.makedirs(ckpt_dir, exist_ok=True)
 
     # dump config
