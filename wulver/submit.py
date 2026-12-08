@@ -101,6 +101,12 @@ def main() -> None:
         sbatch_file = slurm_dir / "submit.slurm"
         slurm_output = slurm_dir / "%x.%j.out"
         slurm_error = slurm_dir / "%x.%j.err"
+    elif method == "loreft" and args.component == "both":
+        slurm_dir = RESULTS_ROOT / "e6_both" / "slurm"
+        slurm_dir.mkdir(parents=True, exist_ok=True)
+        sbatch_file = slurm_dir / "submit.slurm"
+        slurm_output = slurm_dir / "%x.%j.out"
+        slurm_error = slurm_dir / "%x.%j.err"
     else:
         sbatch_file = SBATCH_FILE
         slurm_output = Path("%x.%j.out")

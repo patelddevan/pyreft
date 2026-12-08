@@ -210,7 +210,10 @@ def train(model_name, component):
     env["HF_DATASETS_CACHE"] = str(HF_CACHE_ROOT / "datasets")
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 
-    output_dir = os.path.relpath(OUTPUT_ROOT, start=LOREFT_ROOT)
+    run_output_root = (
+        OUTPUT_ROOT / "e6_both" if component == "both" else OUTPUT_ROOT
+    )
+    output_dir = os.path.relpath(run_output_root, start=LOREFT_ROOT)
     command = [
         sys.executable,
         "-u",
@@ -252,11 +255,10 @@ def train(model_name, component):
         "-wu",
         "0.1",
         "-gd",
-        "-resume",
-        "-save_model",
-        "-output_dir",
-        output_dir,
     ]
+    if component != "both":
+        command.append("-resume")
+    command.extend(["-save_model", "-output_dir", output_dir])
     run(command, cwd=LOREFT_ROOT, env=env)
 
 

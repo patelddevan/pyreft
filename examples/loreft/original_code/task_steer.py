@@ -115,6 +115,10 @@ def finetune(
     # everything is guarded by a single seed
     set_seed(seed)
 
+    if component == "both":
+        resume = False
+        args.resume = False
+
     model_name = model
     model_str = model.split("/")[-1]
     train_dataset_str = train_dataset
@@ -213,6 +217,12 @@ def finetune(
             device_map=device
         )
         config = model.config
+        if component == "both":
+            model.config.use_cache = False
+            model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+            model.enable_input_require_grads()
     dtype = torch.bfloat16 if dtype == "float8" else dtype
 
     if intervention_type == "ConditionedSourceLowRankRotatedSpaceIntervention":
@@ -331,7 +341,9 @@ def finetune(
         compute_metrics=in_training_compute_metrics if task == "glue" else None,
     )
     ckpt_dir = f"{output_dir}/{run_name}"
-    has_ckpt = args.resume and len(glob.glob(os.path.join(ckpt_dir, "checkpoint-*"))) > 0
+    has_ckpt = resume and len(glob.glob(os.path.join(ckpt_dir, "checkpoint-*"))) > 0
+    if component == "both":
+        torch.cuda.empty_cache()
     trainer.train(resume_from_checkpoint=True if has_ckpt else None)
     os.makedirs(ckpt_dir, exist_ok=True)
 
@@ -343,6 +355,9 @@ def finetune(
         json.dump(args_dict, json_file, indent=4)
 
     # ensure everything is in eval mode
+    if component == "both":
+        reft_model.model.gradient_checkpointing_disable()
+        reft_model.model.config.use_cache = True
     reft_model.model.eval()
     for k,v in reft_model.interventions.items():
         _ = (v[0] if isinstance(v, tuple) else v).eval()
@@ -369,6 +384,8 @@ def finetune(
             result_json_file_name = f"{output_dir}/{run_name}/{dataset_name}_{split}_outputs.json"
             with open(result_json_file_name, 'w') as json_file:
                 json.dump(generations, json_file, indent=4)
+            if component == "both":
+                torch.cuda.empty_cache()
 
     # log final eval stats
     result_json_file_name = f"{output_dir}/{run_name}/eval_results.json"
